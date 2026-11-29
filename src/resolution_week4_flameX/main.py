@@ -1,27 +1,34 @@
-from fastapi import FastAPI , HTTPException , Depends , Header , Request , BackgroundTasks
+from fastapi import FastAPI, HTTPException, Depends, Header, Request, BackgroundTasks
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 import sqlite3
 import secrets
 import datetime
-import os
+
 
 def get_api_key_from_request(request: Request) -> str:
     return request.headers.get("x-api-key", "Unknown")
 
-Limiter =Limiter(key_func=get_api_key_from_request)
-app =FastAPI(title="NEPALI LETTERBOXD API")
-app.state.limiter =Limiter
+
+limiter = Limiter(key_func=get_api_key_from_request)
+app = FastAPI(title="NEPALI LETTERBOXD API")
+app.state.limiter = limiter
+
 
 @app.exception_handler(RateLimitExceeded)
-async def rate_limit_handler (request: Request, exc: RateLimitExceeded):
+async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
     return JSONResponse(
-        status_code =429,
-        content ={"detail":"Rate Limit Exceeded;("}
+        status_code=429,
+        content={"detail": "Rate Limit Exceeded;("}
     )
+
+
 DB_FILE = "watchlist.db"
+
+
 def init_db():
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
@@ -38,6 +45,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             owner_key TEXT NOT NULL,
             title TEXT NOT NULL,
+            type TEXT NOT NULL,
             genre TEXT NOT NULL,
             watched INTEGER DEFAULT 0,
             rating INTEGER DEFAULT 0,
@@ -48,7 +56,9 @@ def init_db():
     conn.commit()
     conn.close()
 
+
 init_db()
+
 
 class RegisterBody(BaseModel):
     name: str
@@ -59,6 +69,7 @@ class WatchListBody(BaseModel):
     type: str
     genre: str
 
+
 class RateBody(BaseModel):
     rating: int
     review: str | None = None
@@ -67,16 +78,18 @@ class RateBody(BaseModel):
 async def verify_api_key(x_api_key: str = Header()):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM api_keys WHERE key = ?",( x_api_key ,))
+    cursor.execute("SELECT * FROM api_keys WHERE key = ?", (x_api_key,))
     result = cursor.fetchone()
     conn.close()
     if result is None:
-        raise HTTPException(status_code = 401, detail="Invalid API KEY")
+        raise HTTPException(status_code=401, detail="Invalid API KEY")
     return x_api_key
+
 
 def log_activity(action: str, title: str, api_key: str):
     with open("activity.log", "a") as f:
-        f.write(f"{datetime.datetime.now()} | {action} | {title} | key: {api_key}\n")
+        f.write(f"{datetime.datetime.now()} | {action} | {title} | key: ...{api_key[-4:]}\n")
+
 
 def row_to_dict(row):
     return {
@@ -88,14 +101,14 @@ def row_to_dict(row):
         "rating": row[6],
         "review": row[7],
         "added_at": row[8]
-
     }
 
+
 @app.post("/register", tags=["Auth"])
-async def register(body: RegisterBody):
+@limiter.limit("5/minute", key_func=get_remote_address)
+async def register(request: Request, body: RegisterBody):
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="Name cannot be empty")
-
 
     key = secrets.token_hex(16)
     conn = sqlite3.connect(DB_FILE)
@@ -111,8 +124,9 @@ async def register(body: RegisterBody):
         "message": "Save this key!!!!!"
     }
 
+
 @app.get("/watchlist", tags=["Watchlist"], dependencies=[Depends(verify_api_key)])
-@Limiter.limit("30/minute")
+@limiter.limit("30/minute")
 async def get_watchlist(
     request: Request,
     x_api_key: str = Header(),
@@ -145,39 +159,8 @@ async def get_watchlist(
     return [row_to_dict(r) for r in rows]
 
 
-@app.get("/watchlist" ,tags=["Watchlist"] , dependencies=[Depends(verify_api_key)])
-@Limiter.limit("20/minute")
-async def get_watchlist(
-    request: Request,
-    x_api_key: str = Header(),
-    watched: bool | None = None,
-    type: str | None = None,
-    genre: str | None =None,
-):
-    conn =sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-
-    query = "SELECT * FROM watchlist WHERE owner_key = ?"
-    params = [x_api_key]
-
-    if watched is not None:
-        query += "AND watched = ?"
-        params.append(1 if watched else 0)
-    
-
-    if type is not None:
-        query += "AND genre = ?"
-        params.append(genre.lower())
-    
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
-    conn.close()
-
-    return[row_to_dict(r) for r in rows]
-
-
 @app.post("/watchlist", tags=["Watchlist"], dependencies=[Depends(verify_api_key)])
-@Limiter.limit("10/minute")
+@limiter.limit("10/minute")
 async def add_to_watchlist(
     request: Request,
     body: WatchListBody,
@@ -207,8 +190,9 @@ async def add_to_watchlist(
 
     return row_to_dict(new_entry)
 
+
 @app.patch("/watchlist/{item_id}/watched", tags=["Watchlist"], dependencies=[Depends(verify_api_key)])
-@Limiter.limit("20/minute")
+@limiter.limit("20/minute")
 async def mark_watched(
     request: Request,
     item_id: int,
@@ -228,8 +212,8 @@ async def mark_watched(
         raise HTTPException(status_code=404, detail="Item not found 🔍")
 
     cursor.execute(
-        "UPDATE watchlist SET watched = 1 WHERE id = ?",
-        (item_id,)
+        "UPDATE watchlist SET watched = 1 WHERE id = ? AND owner_key = ?",
+        (item_id, x_api_key)
     )
     conn.commit()
     cursor.execute("SELECT * FROM watchlist WHERE id = ?", (item_id,))
@@ -240,50 +224,47 @@ async def mark_watched(
 
     return row_to_dict(updated)
 
-@app.patch("/watchlist/{item_id}/rate" , tags = ["WatchList"], dependencies=[Depends(verify_api_key)])
-@Limiter.limit("67/minute")
+
+@app.patch("/watchlist/{item_id}/rate", tags=["Watchlist"], dependencies=[Depends(verify_api_key)])
+@limiter.limit("67/minute")
 async def rate_item(
     request: Request,
     item_id: int,
     body: RateBody,
     x_api_key: str = Header()
 ):
-
     if body.rating < 1 or body.rating > 5:
-        raise HTTPException(status_code=400 , detail=" Rating must be between 1 and 5")
+        raise HTTPException(status_code=400, detail="Rating must be between 1 and 5")
 
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute(
         "SELECT * FROM watchlist WHERE id = ? AND owner_key = ?",
-        (item_id , x_api_key)
+        (item_id, x_api_key)
     )
     item = cursor.fetchone()
 
     if item is None:
         conn.close()
-        raise HTTPException(status_code= 404 , detail= "Item not found")
+        raise HTTPException(status_code=404, detail="Item not found")
     if not item[5]:
         conn.close()
-        raise HTTPException(status_code=400 , detail="mark as watched before rating")
+        raise HTTPException(status_code=400, detail="Mark as watched before rating")
 
     cursor.execute(
-        "UPDATE watchlist SET rating = ? , review = ? WHERE id = ?",
-        (body.rating, body.review, item_id)
+        "UPDATE watchlist SET rating = ?, review = ? WHERE id = ? AND owner_key = ?",
+        (body.rating, body.review, item_id, x_api_key)
     )
     conn.commit()
-    cursor.execute("select * FROM watchlist WHERE id = ?", (item_id,))
+    cursor.execute("SELECT * FROM watchlist WHERE id = ?", (item_id,))
     updated = cursor.fetchone()
     conn.close()
 
     return row_to_dict(updated)
 
 
-# ts taking too longerrr than i thoughtttt
-#especially copying pasting the almost same code snippet with so minimum changes
-
-@app.delete("/watchlist/{item_id}", tags = ["Watchlist"], dependencies=[Depends(verify_api_key)])
-@Limiter.limit("67/minute")    #6-7 xd
+@app.delete("/watchlist/{item_id}", tags=["Watchlist"], dependencies=[Depends(verify_api_key)])
+@limiter.limit("67/minute")
 async def delete_item(
     request: Request,
     item_id: int,
@@ -291,26 +272,30 @@ async def delete_item(
     x_api_key: str = Header()
 ):
     conn = sqlite3.connect(DB_FILE)
-    cursor= conn.cursor()
-    cursor.execute()
+    cursor = conn.cursor()
     cursor.execute(
         "SELECT * FROM watchlist WHERE id = ? AND owner_key = ?",
-        (item_id , x_api_key)
+        (item_id, x_api_key)
     )
     item = cursor.fetchone()
 
     if item is None:
         conn.close()
-        raise HTTPException(status_code= 404, detail="Item not found")
-    cursor.execute("DELETE FROM watchlist WHERE id = ?", (item_id))
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    cursor.execute(
+        "DELETE FROM watchlist WHERE id = ? AND owner_key = ?",
+        (item_id, x_api_key)
+    )
     conn.commit()
     conn.close()
 
-    background_tasks.add_task(log_activity , "DELETED", item[2], x_api_key)
+    background_tasks.add_task(log_activity, "DELETED", item[2], x_api_key)
     return {"message": f"'{item[2]}' removed from your watchlist"}
 
+
 @app.get("/watchlist/search", tags=["Watchlist"], dependencies=[Depends(verify_api_key)])
-@Limiter.limit("20/minute")
+@limiter.limit("20/minute")
 async def search_watchlist(
     request: Request,
     q: str,
@@ -330,16 +315,18 @@ async def search_watchlist(
 
     return {"results": [row_to_dict(r) for r in rows]}
 
-@app.get("/watchlist/stats", tags= ["Watchlist"], dependencies= [Depends(verify_api_key)])
-@Limiter.limit("67/minute")
+
+@app.get("/watchlist/stats", tags=["Watchlist"], dependencies=[Depends(verify_api_key)])
+@limiter.limit("67/minute")
 async def get_stats(
     request: Request,
     x_api_key: str = Header()
 ):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM watchlist WHERE owner_key = ?", (x_api_key))
+    cursor.execute("SELECT COUNT(*) FROM watchlist WHERE owner_key = ?", (x_api_key,))
     total = cursor.fetchone()[0]
+
     cursor.execute("SELECT COUNT(*) FROM watchlist WHERE owner_key = ? AND watched = 1", (x_api_key,))
     watched = cursor.fetchone()[0]
 
@@ -350,7 +337,7 @@ async def get_stats(
     series = cursor.fetchone()[0]
 
     cursor.execute(
-        "SELECT AVG(rating) FROM watchlist WHERE owner_key = ? AND rating IS NOT NULL",
+        "SELECT AVG(rating) FROM watchlist WHERE owner_key = ? AND rating > 0",
         (x_api_key,)
     )
     avg_rating = cursor.fetchone()[0]
@@ -358,13 +345,13 @@ async def get_stats(
     cursor.execute(
         """SELECT genre, COUNT(*) as count FROM watchlist
         WHERE owner_key = ? GROUP BY genre ORDER BY count DESC LIMIT 1""",
-        (x_api_key, )
+        (x_api_key,)
     )
     top_genre = cursor.fetchone()
 
     conn.close()
 
-    return{
+    return {
         "total": total,
         "watched": watched,
         "unwatched": total - watched,
@@ -374,9 +361,11 @@ async def get_stats(
         "top_genre": top_genre[0] if top_genre else None
     }
 
+
 def main():
     import uvicorn
-    uvicorn.run("resolution_week4_YOUR_USERNAME.main:app", host="127.0.0.1", port=8000)
+    uvicorn.run("main:app", host="127.0.0.1", port=8000)
+
 
 if __name__ == "__main__":
     main()
